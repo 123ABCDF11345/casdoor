@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/casdoor/casdoor/cred"
 	"github.com/casdoor/casdoor/form"
@@ -40,10 +41,11 @@ func CheckUserSignup(application *Application, organization *Organization, authF
 	}
 
 	if application.IsSignupItemVisible("Username") {
-		if len(authForm.Username) <= 1 {
+		if utf8.RuneCountInString(authForm.Username) <= 1 {
 			return i18n.Translate(lang, "check:Username must have at least 2 characters")
 		}
-		if unicode.IsDigit(rune(authForm.Username[0])) {
+		firstRune, _ := utf8.DecodeRuneInString(authForm.Username)
+		if unicode.IsDigit(firstRune) {
 			return i18n.Translate(lang, "check:Username cannot start with a digit")
 		}
 		if util.IsEmailValid(authForm.Username) {
@@ -739,7 +741,7 @@ func CheckLoginPermission(userId string, application *Application) (bool, error)
 func CheckUsername(username string, lang string) string {
 	if username == "" {
 		return i18n.Translate(lang, "check:Empty username.")
-	} else if len(username) > 255 {
+	} else if utf8.RuneCountInString(username) > 255 {
 		return i18n.Translate(lang, "check:Username is too long (maximum is 255 characters).")
 	}
 
@@ -755,7 +757,7 @@ func CheckUsername(username string, lang string) string {
 func CheckUsernameWithEmail(username string, lang string) string {
 	if username == "" {
 		return i18n.Translate(lang, "check:Empty username.")
-	} else if len(username) > 255 {
+	} else if utf8.RuneCountInString(username) > 255 {
 		return i18n.Translate(lang, "check:Username is too long (maximum is 255 characters).")
 	}
 

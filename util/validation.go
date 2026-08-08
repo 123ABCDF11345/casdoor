@@ -38,8 +38,8 @@ func init() {
 	ReWhiteSpace, _ = regexp.Compile(`\s`)
 	ReFieldWhiteList, _ = regexp.Compile(`^[A-Za-z0-9]+$`)
 	ReFieldWhiteListIdentifier, _ = regexp.Compile(`^[A-Za-z][A-Za-z0-9_]*$`)
-	ReUserName, _ = regexp.Compile("^[a-zA-Z0-9]+([-._][a-zA-Z0-9]+)*$")
-	ReUserNameWithEmail, _ = regexp.Compile(`^([a-zA-Z0-9]+([-._][a-zA-Z0-9]+)*)|([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})$`) // Add support for email formats
+	ReUserName, _ = regexp.Compile(`^[A-Za-z0-9\p{Han}]+([-._·][A-Za-z0-9\p{Han}]+)*$`)
+	ReUserNameWithEmail, _ = regexp.Compile(`^(?:[A-Za-z0-9\p{Han}]+(?:[-._·][A-Za-z0-9\p{Han}]+)*|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})$`) // Add support for email formats
 }
 
 func IsEmailValid(email string) bool {
