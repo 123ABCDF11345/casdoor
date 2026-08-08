@@ -1,0 +1,902 @@
+name: Casdoor Custom Build
+
+on:
+  # 可以手动运行
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "Force Docker build even when upstream has not changed"
+        required: false
+        default: false
+        type: boolean
+
+  # 每天北京时间 04:20 检查官方更新
+  # GitHub Actions cron 使用 UTC
+  schedule:
+    - cron: "20 20 * * *"
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: casdoor-custom-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/casdoor/casdoor.git
+  UPSTREAM_BRANCH: master
+
+  MIRROR_BRANCH: master
+  CUSTOM_BRANCH: custom
+
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/casdoor-zh
+
+jobs:
+  update-build:
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # ============================================================
+      # 1. Checkout custom
+      # ============================================================
+
+      - name: Checkout custom
+        uses: actions/checkout@v6
+        with:
+          ref: custom
+          fetch-depth: 0
+          persist-credentials: true
+
+
+      # ============================================================
+      # 2. Git 配置
+      # ============================================================
+
+      - name: Configure Git
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin master custom
+
+
+      # ============================================================
+      # 3. 获取官方 Casdoor
+      # ============================================================
+
+      - name: Fetch Casdoor upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git remote remove upstream 2>/dev/null || true
+
+          git remote add upstream "${UPSTREAM_URL}"
+
+          git fetch \
+            --prune \
+            upstream \
+            "${UPSTREAM_BRANCH}"
+
+          echo "Latest official Casdoor:"
+          git log \
+            -1 \
+            --oneline \
+            "upstream/${UPSTREAM_BRANCH}"
+
+
+      # ============================================================
+      # 4. 计算版本状态
+      #
+      # 第一次没有 .upstream-sha：
+      # 使用当前 fork/master 作为旧基线
+      # ============================================================
+
+      - name: Resolve versions
+        id: versions
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NEW_SHA="$(git rev-parse "upstream/${UPSTREAM_BRANCH}")"
+
+          FIRST_RUN=false
+
+          if [[ -f ".upstream-sha" ]]; then
+
+            OLD_SHA="$(tr -d '[:space:]' < .upstream-sha)"
+
+            if [[ -z "${OLD_SHA}" ]]; then
+              echo "::error::.upstream-sha is empty"
+              exit 1
+            fi
+
+          else
+
+            FIRST_RUN=true
+
+            # 第一次运行时，以当前 fork/master
+            # 作为“此前官方版本”的基线
+            OLD_SHA="$(git rev-parse origin/master)"
+
+          fi
+
+          if ! git cat-file \
+            -e "${OLD_SHA}^{commit}" \
+            2>/dev/null
+          then
+            echo "::error::Cannot find baseline commit ${OLD_SHA}"
+            exit 1
+          fi
+
+          HAS_UPDATE=true
+
+          if [[ "${OLD_SHA}" == "${NEW_SHA}" ]]; then
+            HAS_UPDATE=false
+          fi
+
+          echo "old_sha=${OLD_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "new_sha=${NEW_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "first_run=${FIRST_RUN}" >> "${GITHUB_OUTPUT}"
+          echo "has_update=${HAS_UPDATE}" >> "${GITHUB_OUTPUT}"
+
+          echo "========================================"
+          echo "First run:        ${FIRST_RUN}"
+          echo "Previous version: ${OLD_SHA}"
+          echo "Latest upstream:  ${NEW_SHA}"
+          echo "Has update:       ${HAS_UPDATE}"
+          echo "========================================"
+
+
+      # ============================================================
+      # 5. 检查从上次安全版本到最新版期间
+      #    官方有没有修改我们的两个敏感文件
+      # ============================================================
+
+      - name: Inspect protected upstream changes
+        id: protected
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          OLD_SHA="${{ steps.versions.outputs.old_sha }}"
+          NEW_SHA="${{ steps.versions.outputs.new_sha }}"
+
+          PROTECTED_CHANGED=false
+
+          if [[ "${OLD_SHA}" != "${NEW_SHA}" ]]; then
+
+            echo "Official changed files:"
+            echo "================================================"
+
+            git diff \
+              --name-only \
+              "${OLD_SHA}..${NEW_SHA}" \
+              | tee /tmp/upstream-files.txt
+
+            echo "================================================"
+
+            if grep \
+              -Fxq \
+              "util/validation.go" \
+              /tmp/upstream-files.txt
+            then
+              echo "::warning::Upstream changed util/validation.go"
+              PROTECTED_CHANGED=true
+            fi
+
+            if grep \
+              -Fxq \
+              "object/check.go" \
+              /tmp/upstream-files.txt
+            then
+              echo "::warning::Upstream changed object/check.go"
+              PROTECTED_CHANGED=true
+            fi
+
+          fi
+
+          echo \
+            "changed=${PROTECTED_CHANGED}" \
+            >> "${GITHUB_OUTPUT}"
+
+
+      # ============================================================
+      # 6. 无论 custom 是否能够跟进，
+      #    fork/master 都自动镜像最新官方源码
+      # ============================================================
+
+      - name: Update clean master mirror
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NEW_SHA="${{ steps.versions.outputs.new_sha }}"
+
+          echo "Updating origin/master to:"
+          echo "${NEW_SHA}"
+
+          git push \
+            origin \
+            "${NEW_SHA}:refs/heads/master" \
+            --force
+
+
+      # ============================================================
+      # 7. 如果上游碰了保护文件：
+      #
+      # master 更新
+      # custom 不更新
+      # Docker 不构建
+      # ============================================================
+
+      - name: Block unsafe automatic update
+        if: steps.protected.outputs.changed == 'true'
+        shell: bash
+        run: |
+          echo "::error::Automatic update blocked."
+          echo
+          echo "Casdoor upstream changed:"
+          echo
+          echo "  util/validation.go"
+          echo "and/or"
+          echo "  object/check.go"
+          echo
+          echo "origin/master has been updated."
+          echo "origin/custom remains unchanged."
+          echo
+          echo "Manual review is required."
+
+          exit 1
+
+
+      # ============================================================
+      # 8. 安全时将官方最新版 merge 到 custom
+      # ============================================================
+
+      - name: Merge upstream into custom
+        if: steps.protected.outputs.changed == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git checkout "${CUSTOM_BRANCH}"
+
+          git merge \
+            --no-edit \
+            "upstream/${UPSTREAM_BRANCH}"
+
+
+      # ============================================================
+      # 9. 自动应用中文用户名 Patch
+      #
+      # 重要特点：
+      #
+      # - 第一次：发现官方原代码 → 自动修改
+      # - 第二次以后：发现已经修改 → 保持不动
+      # - 如果既不是官方代码也不是我们的代码 → 立即失败
+      #
+      # 因此不会发生 sed 乱改
+      # ============================================================
+
+      - name: Apply Chinese username patch
+        if: steps.protected.outputs.changed == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          from pathlib import Path
+          import sys
+
+
+          # ========================================================
+          # 工具函数
+          # ========================================================
+
+          def ensure_replace(
+              text,
+              original,
+              patched,
+              description,
+              expected_original=1,
+              expected_patched=1,
+          ):
+              original_count = text.count(original)
+              patched_count = text.count(patched)
+
+              # 已经是我们的修改版本
+              if (
+                  original_count == 0
+                  and patched_count == expected_patched
+              ):
+                  print(
+                      f"[OK] {description}: "
+                      "already patched"
+                  )
+                  return text
+
+              # 官方原版，执行修改
+              if (
+                  original_count == expected_original
+                  and patched_count == 0
+              ):
+                  print(
+                      f"[PATCH] {description}"
+                  )
+
+                  return text.replace(
+                      original,
+                      patched,
+                  )
+
+              # 其他任何状态一律拒绝自动处理
+              print(
+                  f"[ERROR] Unexpected source for "
+                  f"{description}",
+                  file=sys.stderr,
+              )
+
+              print(
+                  f"original_count={original_count}, "
+                  f"patched_count={patched_count}",
+                  file=sys.stderr,
+              )
+
+              print(
+                  "Casdoor upstream structure may "
+                  "have changed.",
+                  file=sys.stderr,
+              )
+
+              sys.exit(1)
+
+
+          # ========================================================
+          # util/validation.go
+          # ========================================================
+
+          validation = Path(
+              "util/validation.go"
+          )
+
+          if not validation.exists():
+              print(
+                  "[ERROR] util/validation.go not found",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          text = validation.read_text(
+              encoding="utf-8"
+          )
+
+
+          # --------------------------------------------------------
+          # Username
+          # --------------------------------------------------------
+
+          original = (
+              'ReUserName, _ = regexp.Compile('
+              '"^[a-zA-Z0-9]+'
+              '([-._][a-zA-Z0-9]+)*$")'
+          )
+
+          patched = (
+              'ReUserName, _ = regexp.Compile('
+              r'`^[A-Za-z0-9\p{Han}]+'
+              r'([-._·][A-Za-z0-9\p{Han}]+)*$`)'
+          )
+
+          text = ensure_replace(
+              text,
+              original,
+              patched,
+              "ReUserName",
+          )
+
+
+          # --------------------------------------------------------
+          # Username or Email
+          # --------------------------------------------------------
+
+          original = (
+              'ReUserNameWithEmail, _ = regexp.Compile('
+              r'`^([a-zA-Z0-9]+'
+              r'([-._][a-zA-Z0-9]+)*)|'
+              r'([a-zA-Z0-9._%+-]+'
+              r'@[a-zA-Z0-9.-]+'
+              r'\.[a-zA-Z]{2,})$`) '
+              '// Add support for email formats'
+          )
+
+          patched = (
+              'ReUserNameWithEmail, _ = regexp.Compile('
+              r'`^(?:'
+              r'[A-Za-z0-9\p{Han}]+'
+              r'(?:[-._·]'
+              r'[A-Za-z0-9\p{Han}]+)*'
+              r'|'
+              r'[A-Za-z0-9._%+-]+'
+              r'@[A-Za-z0-9.-]+'
+              r'\.[A-Za-z]{2,}'
+              r')$`) '
+              '// Add support for email formats'
+          )
+
+          text = ensure_replace(
+              text,
+              original,
+              patched,
+              "ReUserNameWithEmail",
+          )
+
+          validation.write_text(
+              text,
+              encoding="utf-8",
+          )
+
+
+          # ========================================================
+          # object/check.go
+          # ========================================================
+
+          check = Path(
+              "object/check.go"
+          )
+
+          if not check.exists():
+              print(
+                  "[ERROR] object/check.go not found",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          text = check.read_text(
+              encoding="utf-8"
+          )
+
+
+          # --------------------------------------------------------
+          # unicode/utf8 import
+          # --------------------------------------------------------
+
+          if '"unicode/utf8"' not in text:
+
+              original = '\t"unicode"\n'
+
+              patched = (
+                  '\t"unicode"\n'
+                  '\t"unicode/utf8"\n'
+              )
+
+              if text.count(original) != 1:
+                  print(
+                      "[ERROR] Cannot safely add "
+                      "unicode/utf8 import",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              text = text.replace(
+                  original,
+                  patched,
+              )
+
+              print(
+                  "[PATCH] unicode/utf8 import"
+              )
+
+          else:
+              print(
+                  "[OK] unicode/utf8 import "
+                  "already exists"
+              )
+
+
+          # --------------------------------------------------------
+          # Signup minimum username length
+          # --------------------------------------------------------
+
+          text = ensure_replace(
+              text,
+              'if len(authForm.Username) <= 1 {',
+              (
+                  'if utf8.RuneCountInString('
+                  'authForm.Username) <= 1 {'
+              ),
+              "signup username length",
+          )
+
+
+          # --------------------------------------------------------
+          # First character digit check
+          # --------------------------------------------------------
+
+          original = '''if unicode.IsDigit(rune(authForm.Username[0])) {
+                return i18n.Translate(lang, "check:Username cannot start with a digit")
+              }'''
+
+          patched = '''firstRune, _ := utf8.DecodeRuneInString(authForm.Username)
+              if unicode.IsDigit(firstRune) {
+                return i18n.Translate(lang, "check:Username cannot start with a digit")
+              }'''
+
+          text = ensure_replace(
+              text,
+              original,
+              patched,
+              "first Unicode character check",
+          )
+
+
+          # --------------------------------------------------------
+          # Maximum username length
+          #
+          # CheckUsername
+          # CheckUsernameWithEmail
+          #
+          # 共 2 处
+          # --------------------------------------------------------
+
+          original = (
+              '} else if len(username) > 255 {'
+          )
+
+          patched = (
+              '} else if utf8.RuneCountInString('
+              'username) > 255 {'
+          )
+
+          original_count = text.count(original)
+          patched_count = text.count(patched)
+
+          if (
+              original_count == 2
+              and patched_count == 0
+          ):
+              text = text.replace(
+                  original,
+                  patched,
+              )
+
+              print(
+                  "[PATCH] username maximum length"
+              )
+
+          elif (
+              original_count == 0
+              and patched_count == 2
+          ):
+              print(
+                  "[OK] username maximum length "
+                  "already patched"
+              )
+
+          else:
+              print(
+                  "[ERROR] Unexpected maximum "
+                  "username length code",
+                  file=sys.stderr,
+              )
+
+              print(
+                  f"original={original_count}, "
+                  f"patched={patched_count}",
+                  file=sys.stderr,
+              )
+
+              sys.exit(1)
+
+
+          check.write_text(
+              text,
+              encoding="utf-8",
+          )
+
+
+          print()
+          print(
+              "Chinese username patch "
+              "successfully applied."
+          )
+
+          PY
+
+
+      # ============================================================
+      # 10. Patch 二次验证
+      # ============================================================
+
+      - name: Verify Chinese username patch
+        if: steps.protected.outputs.changed == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          grep \
+            -F '\p{Han}' \
+            util/validation.go \
+            >/dev/null
+
+          grep \
+            -F 'utf8.RuneCountInString' \
+            object/check.go \
+            >/dev/null
+
+          grep \
+            -F 'utf8.DecodeRuneInString' \
+            object/check.go \
+            >/dev/null
+
+          echo "Chinese username patch verified."
+
+
+      # ============================================================
+      # 11. 保存当前已安全吸收的官方 SHA
+      # ============================================================
+
+      - name: Update upstream marker
+        if: steps.protected.outputs.changed == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NEW_SHA="${{ steps.versions.outputs.new_sha }}"
+
+          printf '%s\n' \
+            "${NEW_SHA}" \
+            > .upstream-sha
+
+
+      # ============================================================
+      # 12. 判断 custom 是否发生变化
+      # ============================================================
+
+      - name: Detect custom changes
+        if: steps.protected.outputs.changed == 'false'
+        id: custom_changes
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git add \
+            util/validation.go \
+            object/check.go \
+            .upstream-sha
+
+          if git diff \
+            --cached \
+            --quiet
+          then
+
+            echo "changed=false" \
+              >> "${GITHUB_OUTPUT}"
+
+            echo "No custom source changes."
+
+          else
+
+            echo "changed=true" \
+              >> "${GITHUB_OUTPUT}"
+
+            echo "Custom source changed:"
+
+            git diff \
+              --cached \
+              --stat
+
+          fi
+
+
+      # ============================================================
+      # 13. 提交自动修改
+      # ============================================================
+
+      - name: Commit generated custom source
+        if: |
+          steps.protected.outputs.changed == 'false' &&
+          steps.custom_changes.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NEW_SHA="${{ steps.versions.outputs.new_sha }}"
+
+          git commit \
+            -m "chore: generate Casdoor custom build from ${NEW_SHA:0:12}"
+
+
+      # ============================================================
+      # 14. Push custom
+      # ============================================================
+
+      - name: Push custom
+        if: |
+          steps.protected.outputs.changed == 'false' &&
+          steps.custom_changes.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git push \
+            origin \
+            "${CUSTOM_BRANCH}"
+
+
+      # ============================================================
+      # 15. 决定是否构建
+      #
+      # 以下情况构建：
+      #
+      # - 第一次运行
+      # - 官方有更新且安全
+      # - Patch 导致 custom 改变
+      # - 手动 Force Build
+      # ============================================================
+
+      - name: Decide whether to build
+        if: steps.protected.outputs.changed == 'false'
+        id: build_decision
+        shell: bash
+        env:
+          FORCE_BUILD: ${{ inputs.force_build }}
+        run: |
+          set -euo pipefail
+
+          BUILD=false
+
+          if [[ \
+            "${{ steps.versions.outputs.first_run }}" \
+            == "true" \
+          ]]; then
+            BUILD=true
+          fi
+
+          if [[ \
+            "${{ steps.versions.outputs.has_update }}" \
+            == "true" \
+          ]]; then
+            BUILD=true
+          fi
+
+          if [[ \
+            "${{ steps.custom_changes.outputs.changed }}" \
+            == "true" \
+          ]]; then
+            BUILD=true
+          fi
+
+          if [[ "${FORCE_BUILD}" == "true" ]]; then
+            BUILD=true
+          fi
+
+          echo "build=${BUILD}" \
+            >> "${GITHUB_OUTPUT}"
+
+          echo "Build required: ${BUILD}"
+
+
+      # ============================================================
+      # 16. Buildx
+      # ============================================================
+
+      - name: Set up Docker Buildx
+        if: steps.build_decision.outputs.build == 'true'
+        uses: docker/setup-buildx-action@v4
+
+
+      # ============================================================
+      # 17. GHCR 登录
+      # ============================================================
+
+      - name: Login to GHCR
+        if: steps.build_decision.outputs.build == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+
+      # ============================================================
+      # 18. Docker Metadata
+      # ============================================================
+
+      - name: Docker metadata
+        if: steps.build_decision.outputs.build == 'true'
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: |
+            ghcr.io/${{ env.IMAGE_NAME }}
+
+          tags: |
+            type=raw,value=latest
+            type=raw,value=upstream-${{ steps.versions.outputs.new_sha }}
+            type=sha,prefix=custom-
+
+          labels: |
+            org.opencontainers.image.title=Casdoor Chinese Username
+            org.opencontainers.image.description=Customized Casdoor with Chinese username support
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+
+      # ============================================================
+      # 19. Build + Push
+      #
+      # context: . 非常重要
+      #
+      # 因为源码是在 Action 中修改过的，
+      # 必须使用当前 working tree 作为 Docker context
+      # ============================================================
+
+      - name: Build and push Docker image
+        if: steps.build_decision.outputs.build == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+
+          platforms: linux/amd64
+
+          push: true
+
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+
+      # ============================================================
+      # 20. Summary
+      # ============================================================
+
+      - name: Summary
+        if: steps.protected.outputs.changed == 'false'
+        shell: bash
+        run: |
+          echo "## Casdoor Custom Build" \
+            >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "" \
+            >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "- Upstream: \`${{ steps.versions.outputs.new_sha }}\`" \
+            >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "- First run: \`${{ steps.versions.outputs.first_run }}\`" \
+            >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "- Upstream changed: \`${{ steps.versions.outputs.has_update }}\`" \
+            >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "- Chinese username patch: verified" \
+            >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "- Docker build: \`${{ steps.build_decision.outputs.build }}\`" \
+            >> "${GITHUB_STEP_SUMMARY}"
+
+          if [[ \
+            "${{ steps.build_decision.outputs.build }}" \
+            == "true" \
+          ]]; then
+
+            echo "" \
+              >> "${GITHUB_STEP_SUMMARY}"
+
+            echo "Image:" \
+              >> "${GITHUB_STEP_SUMMARY}"
+
+            echo "\`ghcr.io/${{ env.IMAGE_NAME }}:latest\`" \
+              >> "${GITHUB_STEP_SUMMARY}"
+
+          fi
